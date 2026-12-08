@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Synthetic latency history</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.55 system-ui, sans-serif; --line: light-dark(#dde5ee, #334155); --accent: light-dark(#2563eb, #93c5fd); }
+    body { max-width: 52rem; margin: 3rem auto; padding: 0 1rem; }
+    header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: .6rem; }
+    h1 { font-size: clamp(1.75rem, 5vw, 2.6rem); letter-spacing: -.045em; margin: 0; }
+    h2 { font-size: 1.13rem; margin-bottom: .5rem; }
+    a { color: var(--accent); }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .7rem; margin: 1.5rem 0; }
+    .metric { border: 1px solid var(--line); border-radius: .6rem; padding: .75rem 1rem; }
+    .metric strong { display: block; font-size: 1.35rem; font-variant-numeric: tabular-nums; }
+    canvas { width: 100%; height: 215px; }
+    table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+    th, td { text-align: left; padding: .55rem .65rem; border-bottom: 1px solid var(--line); }
+    .better { color: light-dark(#047857, #6ee7b7); }
+    .worse { color: light-dark(#b91c1c, #fca5a5); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Synthetic latency history</h1>
+    <a href="https://github.com/rjborba/github-pages-metrics-demo/actions/workflows/demo.yml">Run the workflow</a>
+  </header>
+  <p id="status" role="status">Loading run history…</p>
+  <main hidden>
+    <div class="stats">
+      <div class="metric">Latest value<strong id="latest"></strong></div>
+      <div class="metric">Change from previous run<strong id="delta"></strong></div>
+      <div class="metric">Runs retained<strong id="count"></strong></div>
+    </div>
+    <canvas id="trend" role="img" aria-label="Latency by workflow run. Values are listed below."></canvas>
+    <h2>Workflow runs</h2>
+    <table>
+      <thead><tr><th>Run</th><th>Time (UTC)</th><th>Commit</th><th>Latency</th></tr></thead>
+      <tbody id="runs"></tbody>
+    </table>
+  </main>
+  <script type="module">
+    const show = (id, value) => { document.getElementById(id).textContent = value; };
+    const canvas = document.getElementById("trend");
+    const signed = new Intl.NumberFormat("en", { signDisplay: "exceptZero", maximumFractionDigits: 1 });
+    const repo = "https://github.com/rjborba/github-pages-metrics-demo";
+
+    function draw(runs) {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = width * scale;
+      canvas.height = height * scale;
+      const ctx = canvas.getContext("2d");
+      ctx.scale(scale, scale);
+      const style = getComputedStyle(canvas);
+      const values = runs.map(run => run.valueMs);
+      const minimum = Math.min(...values);
+      const maximum = Math.max(...values);
+      const padding = Math.max(5, (maximum - minimum) * .2);
+      const low = Math.max(0, minimum - padding);
+      const high = maximum + padding;
+      const left = 66;
+      const right = width - 14;
+      const top = 12;
+      const bottom = height - 24;
+      const y = value => bottom - (value - low) / (high - low) * (bottom - top);
+      const x = index => runs.length === 1 ? (left + right) / 2 : left + (right - left) * index / (runs.length - 1);
+      ctx.fillStyle = style.color;
+      ctx.font = "12px system-ui";
+      ctx.strokeStyle = style.getPropertyValue("--line");
+      for (let i = 0; i < 4; i++) {
+        const value = low + i * (high - low) / 3;
+        ctx.fillText(Math.round(value) + " ms", 0, y(value) + 4, left - 4);
+        ctx.beginPath();
+        ctx.moveTo(left, y(value));
+        ctx.lineTo(right, y(value));
+        ctx.stroke();
+      }
+      ctx.fillText("Oldest", left, height - 4);
+      ctx.textAlign = "right";
+      ctx.fillText("Latest", right, height - 4);
+      ctx.strokeStyle = ctx.fillStyle = style.getPropertyValue("--accent");
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      values.forEach((value, index) => ctx.lineTo(x(index), y(value)));
+      ctx.stroke();
+      values.forEach((value, index) => {
+        ctx.beginPath();
+        ctx.arc(x(index), y(value), 4, 0, 2 * Math.PI);
+        ctx.fill();
+      });
+    }
+
+    try {
+      const response = await fetch("./history.json", { cache: "no-store" });
+      if (!response.ok) throw new Error("Cannot load history (" + response.status + ").");
+      const runs = await response.json();
+      if (runs.length === 0) throw new Error("No workflow runs yet.");
+      const latest = runs.at(-1);
+      const previous = runs.at(-2);
+      show("latest", latest.valueMs + " ms");
+      show("count", runs.length);
+      if (previous) {
+        const delta = latest.valueMs - previous.valueMs;
+        show("delta", signed.format(delta) + " ms (" + signed.format(100 * delta / previous.valueMs) + "%)");
+        document.getElementById("delta").className = delta < 0 ? "better" : delta > 0 ? "worse" : "";
+      } else {
+        show("delta", "First run");
+      }
+      for (const run of [...runs].reverse()) {
+        const row = document.getElementById("runs").insertRow();
+        const link = document.createElement("a");
+        link.href = repo + "/actions/runs/" + encodeURIComponent(run.id);
+        link.textContent = run.id;
+        row.insertCell().append(link);
+        row.insertCell().textContent = run.at.replace("T", " ").replace("Z", "");
+        row.insertCell().textContent = run.revision.slice(0, 8);
+        row.insertCell().textContent = run.valueMs + " ms";
+      }
+      show("status", "Generated demo values in milliseconds");
+      document.querySelector("main").hidden = false;
+      new ResizeObserver(() => draw(runs)).observe(canvas);
+    } catch (error) {
+      show("status", error.message);
+    }
+  </script>
+</body>
+</html>

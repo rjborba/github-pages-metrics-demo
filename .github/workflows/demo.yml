@@ -1,0 +1,94 @@
+name: Publish synthetic metrics
+
+on:
+  workflow_dispatch:
+    inputs:
+      value_ms:
+        description: Synthetic latency in whole milliseconds (0 picks a random value)
+        type: number
+        default: 0
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Generate one synthetic result
+        env:
+          VALUE_MS: ${{ inputs.value_ms }}
+        run: |
+          input="${VALUE_MS:-0}"
+          if [[ ! "$input" =~ ^[0-9]{1,6}$ ]]; then
+            echo "::error::Use a whole number between 0 and 999999."
+            exit 1
+          fi
+          value=$((10#$input))
+          if (( value == 0 )); then value=$((80 + RANDOM % 101)); fi
+          jq -n --arg id "$GITHUB_RUN_ID" --arg revision "$GITHUB_SHA" \
+            --arg at "$(date -u +%FT%TZ)" --argjson valueMs "$value" \
+            '{id: $id, revision: $revision, at: $at, valueMs: $valueMs}' \
+            > "$RUNNER_TEMP/run.json"
+          printf 'Synthetic sample: **%s ms**\n' "$value" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save the result
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-metric
+          path: ${{ runner.temp }}/run.json
+          retention-days: 30
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Build the dashboard from retained artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          history="$RUNNER_TEMP/history"
+          site="$RUNNER_TEMP/site"
+          mkdir "$history" "$site"
+          gh api --paginate -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f name=synthetic-metric -f per_page=100 \
+            --jq '.artifacts[] | select(.expired == false) | [.id, .workflow_run.id] | @tsv' \
+            > "$RUNNER_TEMP/artifacts.tsv"
+          while IFS=$'\t' read -r artifact_id run_id; do
+            if [[ "$run_id" == "$GITHUB_RUN_ID" ]]; then continue; fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$RUNNER_TEMP/run.zip"
+            unzip -p "$RUNNER_TEMP/run.zip" run.json > "$history/$artifact_id.json"
+          done < "$RUNNER_TEMP/artifacts.tsv"
+          cp "$RUNNER_TEMP/run.json" "$history/current.json"
+          jq -s 'sort_by(.at, (.id | tonumber))' "$history"/*.json > "$site/history.json"
+          cp index.html "$site/index.html"
+          jq -r '"Dashboard contains **\(length)** run(s)."' "$site/history.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+
+  publish:
+    needs: collect
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Deploy dashboard
+        id: deploy
+        uses: actions/deploy-pages@v4
